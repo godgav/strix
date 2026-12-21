@@ -2,21 +2,16 @@
 
 from __future__ import annotations
 
-import io
 import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from strix.core.paths import run_dir_for, run_record_path
 from strix.memory.redact import REDACTION_VERSION, redact_text
 from strix.report.writer import read_run_record
 
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 _SUMMARY_LIMIT = 2000
 _FOLLOW_UP_LIMIT = 1000
@@ -51,6 +46,12 @@ class _Report:
     follow_up: str
 
 
+@dataclass(frozen=True)
+class _Draft:
+    summary: str
+    follow_up: str
+
+
 def _read_report(run_name: str) -> _Report:
     directory = run_dir_for(run_name)
     if Path(run_name).name != run_name or run_name in {".", ".."}:
@@ -76,7 +77,7 @@ def _read_report(run_name: str) -> _Report:
     return _Report(run_id, end, summary, follow_up)
 
 
-def _prepare(text: str) -> str:
+def _prepare_candidate_text(text: str) -> str:
     # Even the two allowed fields can contain pasted code or a transcript.
     # Without a reliable boundary, omit everything after a detail heading.
     safe = _FENCE.sub("[code omitted]", redact_text(text))
@@ -85,14 +86,25 @@ def _prepare(text: str) -> str:
     return safe
 
 
-def _redact(summary: str, follow_up: str) -> tuple[str, str]:
+def _redact(draft: _Draft) -> _Draft:
     try:
-        return _prepare(summary), _prepare(follow_up)
+        return _Draft(
+            _prepare_candidate_text(draft.summary),
+            _prepare_candidate_text(draft.follow_up),
+        )
     except Exception:  # noqa: BLE001 - never disclose a draft or an exception containing it
         raise ReviewError("Redaction failed. Nothing was approved.") from None
 
 
-def _line(prompt: str) -> str:
+def _is_valid_draft(draft: _Draft) -> bool:
+    return (
+        bool(draft.summary.strip())
+        and len(draft.summary) <= _SUMMARY_LIMIT
+        and len(draft.follow_up) <= _FOLLOW_UP_LIMIT
+    )
+
+
+def _read_line(prompt: str) -> str:
     sys.stdout.write(prompt)
     sys.stdout.flush()
     line = sys.stdin.readline()
@@ -101,43 +113,34 @@ def _line(prompt: str) -> str:
     return line.rstrip("\r\n")
 
 
-def _read_replacement(read: Callable[[str], str]) -> str:
+def _edit() -> str:
     lines: list[str] = []
-    sys.stdout.write("Input hidden. Enter replacement text, then a single . on its own line.\n")
-    while (line := read("> ")) != ".":
+    sys.stdout.write("Enter replacement text, then a single . on its own line.\n")
+    while (line := _read_line("> ")) != ".":
         lines.append(line)
     return "\n".join(lines)
-
-
-if sys.platform == "win32":
-    import getpass
-
-    def _edit() -> str:
-        return _read_replacement(getpass.getpass)
-
-else:
-    import termios
-
-    def _edit() -> str:
-        # Keep echo off for the whole paste. Per-line getpass flushes queued lines.
-        try:
-            fd = sys.stdin.fileno()
-        except io.UnsupportedOperation:
-            return _read_replacement(_line)
-        saved = termios.tcgetattr(fd)
-        hidden = saved.copy()
-        hidden[3] = (hidden[3] & ~termios.ECHO) | termios.ECHONL
-        try:
-            termios.tcsetattr(fd, termios.TCSANOW, hidden)
-            return _read_replacement(_line)
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
 def _show(label: str, value: str, limit: int) -> None:
     sys.stdout.write(f"{label} ({len(value)}/{limit})\n")
     for line in value.split("\n"):
         sys.stdout.write(f"  | {line}\n")
+
+
+def _verify_approval(
+    engagement: str, run_name: str, report: _Report, draft: _Draft
+) -> tuple[ApprovedReview | None, _Draft]:
+    if _read_report(run_name) != report:
+        raise ReviewError("The run changed. Start a new review.")
+    checked = _redact(draft)
+    if checked != draft or not _is_valid_draft(checked):
+        return None, checked
+    return (
+        ApprovedReview(
+            engagement, report.run_id, checked.summary, checked.follow_up, REDACTION_VERSION
+        ),
+        checked,
+    )
 
 
 def review_run(engagement: str, run_name: str) -> ApprovedReview | None:
@@ -148,37 +151,27 @@ def review_run(engagement: str, run_name: str) -> ApprovedReview | None:
         raise ReviewError("Invalid engagement or run name.")
     report = _read_report(run_name)
     label = run_name if report.run_id == run_name else f"{run_name} ({report.run_id})"
-    draft = (report.summary, report.follow_up)
+    draft = _Draft(report.summary, report.follow_up)
     try:
         while True:
-            summary, follow_up = _redact(*draft)
+            draft = _redact(draft)
             sys.stdout.write(f"\nEngagement {engagement}   Run {label}\n")
-            _show("Summary", summary, _SUMMARY_LIMIT)
-            _show("Follow-up", follow_up, _FOLLOW_UP_LIMIT)
-            valid = (
-                bool(summary.strip())
-                and len(summary) <= _SUMMARY_LIMIT
-                and len(follow_up) <= _FOLLOW_UP_LIMIT
-            )
+            _show("Summary", draft.summary, _SUMMARY_LIMIT)
+            _show("Follow-up", draft.follow_up, _FOLLOW_UP_LIMIT)
+            valid = _is_valid_draft(draft)
             if not valid:
                 sys.stdout.write("Provide a nonempty summary and edit fields to fit the limits.\n")
             prompt = "Check for secrets. Type summary, follow-up, approve or cancel [cancel] > "
-            action = _line(prompt).strip().lower()
-            draft = (summary, follow_up)
+            action = _read_line(prompt).strip().lower()
             if action in ("", "cancel"):
                 return None
             if action == "summary":
-                draft = (_edit(), follow_up)
+                draft = _Draft(_edit(), draft.follow_up)
             elif action == "follow-up":
-                draft = (summary, _edit())
+                draft = _Draft(draft.summary, _edit())
             elif action == "approve" and valid:
-                if _read_report(run_name) != report:
-                    raise ReviewError("The run changed. Start a new review.")
-                checked = _redact(*draft)
-                if checked == draft:
-                    return ApprovedReview(
-                        engagement, report.run_id, summary, follow_up, REDACTION_VERSION
-                    )
-                draft = checked
+                approved, draft = _verify_approval(engagement, run_name, report, draft)
+                if approved is not None:
+                    return approved
     except (EOFError, KeyboardInterrupt):
         return None

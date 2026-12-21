@@ -31,7 +31,7 @@ def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return directory
 
 
-def save(run: Path, summary: str, follow_up: str = "Rotate.", **overrides: object) -> None:
+def save(run: Path, summary: str, follow_up: str = "Rotate.", /, **overrides: object) -> None:
     write_run_record(
         run,
         {
@@ -83,6 +83,7 @@ def test_incomplete(run: Path, monkeypatch: pytest.MonkeyPatch, status: str) -> 
     save(run, "hidden", status=status)
     with pytest.raises(ReviewError):
         review(monkeypatch)
+    assert isinstance(sys.stdout, Terminal)
     assert not sys.stdout.getvalue()
 
 
@@ -129,6 +130,7 @@ def test_edits(run: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert approved is not None
     assert approved.summary == "Edited\npassword=[REDACTED:password]"
     assert approved.follow_up == "Revoke token=[REDACTED:token]"
+    assert "Input hidden" not in shown
     assert "forgotten" not in shown and "example" not in shown
     assert shown.rindex(approved.follow_up) > shown.rindex("password=[REDACTED:password]")
 
@@ -147,6 +149,18 @@ def test_limits_after_masking(run: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         assert review(monkeypatch, "approve\ncancel\n")[0] is None
         fixed, _ = review(monkeypatch, "summary\nok\n.\nfollow-up\nfix\n.\napprove\n")
         assert fixed and fixed.summary == "ok" and fixed.follow_up == "fix"
+
+
+def test_tabs_preserved_and_counted_as_single_chars(
+    run: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    summary = "a\t" * 1000
+    follow_up = "col1\tcol2\t" + "x" * 990
+    save(run, summary, follow_up)
+    approved, _ = review(monkeypatch)
+    assert approved is not None
+    assert approved.summary == summary
+    assert approved.follow_up == follow_up
 
 
 @pytest.mark.parametrize(
@@ -240,7 +254,16 @@ def test_controls(run: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             "ssh -p2222 host",
             "sqlmap -u 'https://site.test?q=1'",
             "Bearer <token>",
+            "Authorization: Bearer <token>",
+            "Authorization: ApiKey <api-key>",
+            "Authorization: Bearer ${API_TOKEN}",
+            "API_KEY=${API_KEY}",
+            "API_KEY: ${API_KEY}",
+            'API_KEY="${API_KEY}"',
+            "token=<token>",
+            "token: <your-token>",
             'API_KEY = os.environ["API_KEY"]',
+            "col1\tcol2",
             "test@example.com",
             "X-Request-Id: a3bda24f-63c5-4307-b02c-a0159c52e949",
         ]
@@ -256,15 +279,61 @@ def test_controls(run: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ('curl -u "admin:two words" -v', 'curl -u "admin:[REDACTED:password]" -v'),
         ('Cookie: foo="session"; bar=two', "Cookie: foo=[REDACTED:cookie]; bar=[REDACTED:cookie]"),
         (
+            'curl -H "Cookie: sid=abc" https://example.com',
+            'curl -H "Cookie: sid=[REDACTED:cookie]" https://example.com',
+        ),
+        (
+            "curl -H 'Cookie: sid=abc; theme=dark' https://example.com",
+            "curl -H 'Cookie: sid=[REDACTED:cookie]; theme=[REDACTED:cookie]' https://example.com",
+        ),
+        (
+            'curl -H "Set-Cookie: id=test; Path=/; HttpOnly" https://example.com',
+            'curl -H "Set-Cookie: id=[REDACTED:cookie]; Path=/; HttpOnly" https://example.com',
+        ),
+        (
             "Set-Cookie: id=test; Path=/; HttpOnly",
             "Set-Cookie: id=[REDACTED:cookie]; Path=/; HttpOnly",
         ),
         ("Authorization: Basic abc==", "Authorization: Basic [REDACTED:authorization]"),
+        ("Authorization: ApiKey secret123", "Authorization: ApiKey [REDACTED:authorization]"),
+        (
+            'Authorization: OAuth oauth_token="xyz", oauth_signature="sig"',
+            "Authorization: OAuth [REDACTED:authorization]",
+        ),
+        (
+            "Authorization: NTLM TlRMTVNTUAABAAAAB4IIog==",
+            "Authorization: NTLM [REDACTED:authorization]",
+        ),
+        ("Authorization: SSWS 00abc123def456", "Authorization: SSWS [REDACTED:authorization]"),
+        (
+            'Authorization: Digest username="Mufasa", realm="test", response="6629fae4"',
+            "Authorization: Digest [REDACTED:authorization]",
+        ),
+        (
+            "Authorization: AWS4-HMAC-SHA256 "
+            "Credential=AKIAEXAMPLE000000000/20260101/us-east-1/s3/aws4_request, "
+            "SignedHeaders=host, Signature=fe5f80f7",
+            "Authorization: AWS4-HMAC-SHA256 [REDACTED:authorization]",
+        ),
+        (
+            'curl -H "Authorization: ApiKey secret123" https://example.com',
+            'curl -H "Authorization: ApiKey [REDACTED:authorization]" https://example.com',
+        ),
+        (
+            'curl -H \'Authorization: Digest username="a", response="b"\' https://example.com',
+            "curl -H 'Authorization: Digest [REDACTED:authorization]' https://example.com",
+        ),
         (
             "https://u:pw@test/?password=abc&n=2",
             "https://u:[REDACTED:url]@test/?password=[REDACTED:password]&n=2",
         ),
         ("password: |\n  secret\n  tail\nname: test", "password: [REDACTED:password]\nname: test"),
+        ("token: [see findings]\nNext line", "token: [REDACTED:token]\nNext line"),
+        ("token: {not json}\nNext line", "token: [REDACTED:token]\nNext line"),
+        ("token=[REDACTED:unknown]\nNext line", "token=[REDACTED:token]\nNext line"),
+        ("password=${PASSWORD}", "password=[REDACTED:password]"),
+        ("password=<password>", "password=[REDACTED:password]"),
+        ("password: ${PASSWORD}\nNext line", "password: [REDACTED:password]\nNext line"),
         ('{"password":"x","mode":"debug"}', '{"password":"[REDACTED:password]","mode":"debug"}'),
         ("?%70assword=test&user=me", "?%70assword=[REDACTED:password]&user=me"),
         ("user=a&password=a,b)c&x=3", "user=a&password=[REDACTED:password]&x=3"),
@@ -300,6 +369,7 @@ def test_redaction_failure(run: Path, monkeypatch: pytest.MonkeyPatch, editing: 
     with pytest.raises(ReviewError, match="Redaction failed") as error:
         review(monkeypatch, f"summary\n{unsafe}\n.\napprove\n" if editing else "approve\n")
     assert "confidential" not in str(error.value)
+    assert isinstance(sys.stdout, Terminal)
     assert "confidential" not in sys.stdout.getvalue()
 
 
@@ -307,9 +377,9 @@ def test_recheck_on_approval(run: Path, monkeypatch: pytest.MonkeyPatch) -> None
     save(run, "original")
 
     class ChangingRun(Terminal):
-        def readline(self, size: int = -1) -> str:
+        def readline(self, size: int | None = -1) -> str:  # type: ignore[override]
             save(run, "resumed", status="running")
-            return super().readline(size)
+            return super().readline(-1 if size is None else size)
 
     monkeypatch.setattr(sys, "stdin", ChangingRun("approve\n"))
     monkeypatch.setattr(sys, "stdout", Terminal())
@@ -337,8 +407,9 @@ def test_changed_final_check_requires_fresh_approval(
 
 def test_no_unattended_approval(run: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     save(run, "original")
+    output = Terminal()
     monkeypatch.setattr(sys, "stdin", io.StringIO("approve\n"))
-    monkeypatch.setattr(sys, "stdout", Terminal())
+    monkeypatch.setattr(sys, "stdout", output)
     with pytest.raises(ReviewError, match="interactive"):
         review_run("Acme", "audit")
-    assert not sys.stdout.getvalue()
+    assert not output.getvalue()
