@@ -45,11 +45,14 @@ class ApprovedSummary:
 
     @property
     def search_text(self) -> str:
+        """Return the combined summary and follow-up text indexed for keyword recall."""
         return f"{self.summary}\n{self.follow_up}"
 
 
 @dataclass(frozen=True, slots=True)
 class MemoryVector:
+    """Optional precomputed embedding vector stored alongside a memory record."""
+
     model_id: str
     dimensions: int
     values: tuple[float, ...]
@@ -75,6 +78,7 @@ class MemoryRecord:
 
     @property
     def record_id(self) -> str:
+        """Return the deterministic SHA-256 archive identifier for this record."""
         identity = (self.summary.engagement_id, self.summary.run_id, self.summary_key)
         return sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
@@ -97,22 +101,40 @@ class RecallFilter:
             if value is not None:
                 _validate_id(value)
 
+    def matches(self, engagement: EngagementId, record: MemoryRecord) -> bool:
+        """Return whether record belongs to engagement and satisfies metadata filters."""
+        return (
+            record.summary.engagement_id == engagement
+            and (self.run_id is None or record.summary.run_id == self.run_id)
+            and (self.record_id is None or record.record_id == self.record_id)
+            and (self.asset_id is None or record.summary.asset_id == self.asset_id)
+            and (not self.ungrouped or record.summary.asset_id is None)
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class RecallHit:
+    """Single search result pairing a record identifier, summary, and optional score."""
+
     record_id: str
     summary: ApprovedSummary
     score: float | None = None
 
 
 def validate_save(engagement: EngagementId, record: MemoryRecord) -> None:
+    """Validate engagement scope and record type before persisting to storage."""
     _validate_id(engagement)
+    if type(record) is not MemoryRecord:
+        raise TypeError("Only approved memory records can be archived")
     if record.summary.engagement_id != engagement:
         raise ValueError("Summary belongs to a different engagement")
 
 
-def validate_search(engagement: EngagementId, filters: RecallFilter, limit: int) -> None:
+def validate_keyword_search(engagement: EngagementId, filters: RecallFilter, limit: int) -> None:
+    """Validate engagement scope, filter type, and limit for keyword search."""
     _validate_id(engagement)
+    if type(filters) is not RecallFilter:
+        raise TypeError("Expected a RecallFilter")
     if type(limit) is not int or limit <= 0:
         raise ValueError("Search limit must be a positive integer")
     if filters.vector is not None:
@@ -122,10 +144,16 @@ def validate_search(engagement: EngagementId, filters: RecallFilter, limit: int)
 class MemoryBackend(Protocol):
     """One explicit engagement per operation. Close releases the entire backend."""
 
-    async def save(self, engagement: EngagementId, record: MemoryRecord) -> None: ...
+    async def save(self, engagement: EngagementId, record: MemoryRecord) -> None:
+        """Store or update an approved record scoped to engagement."""
+        ...
 
     async def search(
         self, engagement: EngagementId, filters: RecallFilter, *, limit: int
-    ) -> list[RecallHit]: ...
+    ) -> list[RecallHit]:
+        """Query archived summaries within engagement up to limit hits."""
+        ...
 
-    async def close(self) -> None: ...
+    async def close(self) -> None:
+        """Release backend resources and disallow subsequent operations."""
+        ...

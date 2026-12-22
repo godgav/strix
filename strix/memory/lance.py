@@ -21,12 +21,12 @@ from .backend import (
     MemoryRecord,
     RecallFilter,
     RecallHit,
+    validate_keyword_search,
     validate_save,
-    validate_search,
 )
 
 
-def _initialize(root: Path) -> None:
+def _configure_worker_env(root: Path) -> None:
     # Lance creates files on native threads. A worker-local mask covers even transient
     # files without changing permissions for unrelated writes in the scan process.
     os.umask(0o077)
@@ -90,6 +90,15 @@ def _save(root: Path, record: MemoryRecord) -> None:
         _upsert(table, record)
 
 
+def _ensure_keyword_index(table: Any) -> None:
+    # Lance includes unindexed fragments in BM25. Refresh when they reach half
+    # the corpus so new saves don't eventually turn every search into a full scan.
+    stats = table.index_stats("keyword")
+    if stats is None or stats.num_unindexed_rows >= stats.num_indexed_rows:
+        fts = import_module("lancedb.index").FTS(stem=False, remove_stop_words=False)
+        table.create_index("search_text", config=fts, name="keyword", replace=True)
+
+
 def _upsert(table: Any, record: MemoryRecord) -> None:
     expr = import_module("lancedb.expr")
     predicate = (expr.col("engagement_id") == expr.lit(record.summary.engagement_id)) & (
@@ -110,35 +119,44 @@ def _upsert(table: Any, record: MemoryRecord) -> None:
     table.merge_insert("record_id").when_matched_update_all().when_not_matched_insert_all().execute(
         data
     )
-    # Lance includes unindexed fragments in BM25. Refresh when they reach half
-    # the corpus so new saves don't eventually turn every search into a full scan.
-    stats = table.index_stats("keyword")
-    if stats is None or stats.num_unindexed_rows >= stats.num_indexed_rows:
-        fts = import_module("lancedb.index").FTS(stem=False, remove_stop_words=False)
-        table.create_index("search_text", config=fts, name="keyword", replace=True)
+    _ensure_keyword_index(table)
 
 
 def _search(
     root: Path, engagement: EngagementId, filters: RecallFilter, limit: int
 ) -> list[RecallHit]:
     _check_root(root)
-    db = import_module("lancedb").connect(root)
-    if "summaries" not in db.list_tables().tables:
-        return []
-    table = db.open_table("summaries")
-    expr = import_module("lancedb.expr")
-    predicate = expr.col("engagement_id") == expr.lit(engagement)
-    for name in ("run_id", "record_id", "asset_id"):
-        value = getattr(filters, name)
-        if value is not None:
-            predicate &= expr.col(name) == expr.lit(value)
-    if filters.ungrouped:
-        predicate &= expr.col("asset_id") == expr.lit("")
-    query = table.search()
-    if filters.text:
-        match = import_module("lancedb.query").MatchQuery(filters.text, "search_text")
-        query = table.search(match, query_type="fts")
-    rows = query.where(predicate, prefilter=True).limit(limit).to_list()
+    with (root / ".write.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        db = import_module("lancedb").connect(root)
+        if "summaries" not in db.list_tables().tables:
+            return []
+        table = db.open_table("summaries")
+        if filters.text and table.index_stats("keyword") is None:
+            if table.count_rows() == 0:
+                return []
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            table = db.open_table("summaries")
+            if table.index_stats("keyword") is None:
+                if table.count_rows() == 0:
+                    return []
+                _ensure_keyword_index(table)
+                table = db.open_table("summaries")
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        expr = import_module("lancedb.expr")
+        predicate = expr.col("engagement_id") == expr.lit(engagement)
+        for name in ("run_id", "record_id", "asset_id"):
+            value = getattr(filters, name)
+            if value is not None:
+                predicate &= expr.col(name) == expr.lit(value)
+        if filters.ungrouped:
+            predicate &= expr.col("asset_id") == expr.lit("")
+        query = table.search()
+        if filters.text:
+            match = import_module("lancedb.query").MatchQuery(filters.text, "search_text")
+            query = table.search(match, query_type="fts")
+        rows = query.where(predicate, prefilter=True).limit(limit).to_list()
     for row in rows:
         row["asset_id"] = row["asset_id"] or None
     return [
@@ -162,21 +180,24 @@ class LanceDBBackend:
         self._worker = ProcessPoolExecutor(
             max_workers=1,
             mp_context=multiprocessing.get_context("spawn"),
-            initializer=_initialize,
+            initializer=_configure_worker_env,
             initargs=(self._root,),
         )
 
     async def save(self, engagement: EngagementId, record: MemoryRecord) -> None:
+        """Persist or update an approved record in the local LanceDB archive."""
         validate_save(engagement, record)
         await asyncio.get_running_loop().run_in_executor(self._worker, _save, self._root, record)
 
     async def search(
         self, engagement: EngagementId, filters: RecallFilter, *, limit: int
     ) -> list[RecallHit]:
-        validate_search(engagement, filters, limit)
+        """Search archived records in engagement using LanceDB filters and BM25 FTS."""
+        validate_keyword_search(engagement, filters, limit)
         return await asyncio.get_running_loop().run_in_executor(
             self._worker, _search, self._root, engagement, filters, limit
         )
 
     async def close(self) -> None:
+        """Shut down the background worker process and release archive handles."""
         await asyncio.to_thread(self._worker.shutdown)

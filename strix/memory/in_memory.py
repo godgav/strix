@@ -10,12 +10,14 @@ from .backend import (
     MemoryRecord,
     RecallFilter,
     RecallHit,
+    validate_keyword_search,
     validate_save,
-    validate_search,
 )
 
 
 class InMemoryBackend:
+    """In-memory reference backend using SQLite FTS5 for BM25 keyword ranking."""
+
     def __init__(self) -> None:
         self._records: dict[str, MemoryRecord] = {}
         self._closed = False
@@ -25,6 +27,7 @@ class InMemoryBackend:
             raise RuntimeError("Archive is closed")
 
     async def save(self, engagement: EngagementId, record: MemoryRecord) -> None:
+        """Store or update an approved record in memory, preserving first archive time."""
         self._ensure_open()
         validate_save(engagement, record)
         previous = self._records.get(record.record_id)
@@ -36,16 +39,11 @@ class InMemoryBackend:
     async def search(
         self, engagement: EngagementId, filters: RecallFilter, *, limit: int
     ) -> list[RecallHit]:
+        """Search archived records in engagement with optional BM25 keyword ranking."""
         self._ensure_open()
-        validate_search(engagement, filters, limit)
+        validate_keyword_search(engagement, filters, limit)
         eligible = [
-            record
-            for record in self._records.values()
-            if record.summary.engagement_id == engagement
-            and (filters.run_id is None or record.summary.run_id == filters.run_id)
-            and (filters.record_id is None or record.record_id == filters.record_id)
-            and (filters.asset_id is None or record.summary.asset_id == filters.asset_id)
-            and (not filters.ungrouped or record.summary.asset_id is None)
+            record for record in self._records.values() if filters.matches(engagement, record)
         ]
         if not filters.text:
             return [RecallHit(r.record_id, r.summary) for r in eligible[:limit]]
@@ -72,5 +70,6 @@ class InMemoryBackend:
             ]
 
     async def close(self) -> None:
+        """Close the archive and discard all in-memory records."""
         self._closed = True
         self._records.clear()
