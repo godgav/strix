@@ -30,7 +30,7 @@ jobs:
           echo "FACTORY_REV $SIDE $PYTHON_VERSION $(git rev-parse HEAD)"
           cat > "$RUNNER_TEMP/factory_trace.py" <<'PY'
           import faulthandler, json, os, sys, pytest
-          trace = os.fdopen(os.dup(2), "w")
+          trace = os.fdopen(os.dup(2), 'w')
           path = os.path.join(os.environ['RUNNER_TEMP'], 'completed.jsonl')
           def emit(status, node):
               print('\nFACTORY_TEST '+json.dumps([status,node]), file=sys.__stdout__, flush=True)
@@ -48,6 +48,8 @@ jobs:
               if report.failed:
                   emit('failed',report.nodeid)
                   print('FACTORY_ERROR '+str(report.longrepr).splitlines()[-1][:300],file=sys.__stdout__,flush=True)
+              elif report.skipped:
+                  emit('skipped',report.nodeid)
               elif report.when=='call' and report.passed:
                   emit('passed',report.nodeid)
           def pytest_runtest_logfinish(nodeid,location):
@@ -55,16 +57,18 @@ jobs:
               emit('end',nodeid)
           PY
           export PYTHONPATH="$RUNNER_TEMP"
-          suspect='tests/test_tool_call_ids_providers.py::test_tool_call_ids_are_repaired_on_every_route[openrouter/anthropic/claude-sonnet-4.6-empty-id-streamed]'
-          echo 'FACTORY_SCOPE Isolated suspected stall and all files outside test_tool_call_ids_providers.py'
           result=0
-          uv run --frozen pytest -p factory_trace -q --tb=line "$suspect" > "$RUNNER_TEMP/trace" 2>&1 || result=$?
-          cat "$RUNNER_TEMP/trace"
-          if grep -Fq 'Timeout (0:01:15)!' "$RUNNER_TEMP/trace"; then
-            echo FACTORY_WATCHDOG
-          fi
-          rc=0
-          uv run --frozen pytest -p factory_trace -q --tb=line --ignore=tests/test_tool_call_ids_providers.py || rc=$?
-          echo "FACTORY_EXIT $rc"
-          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-          exit "$result"
+          for attempt in 1 2 3 4; do
+            rc=0
+            uv run --frozen pytest -p factory_trace -q --tb=line -o console_output_style=count > "$RUNNER_TEMP/trace" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/trace"
+            if grep -Fq 'Timeout (0:01:15)!' "$RUNNER_TEMP/trace"; then
+              echo FACTORY_WATCHDOG
+              result=1
+            else
+              echo "FACTORY_EXIT $rc"
+              if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+              exit "$result"
+            fi
+          done
+          exit 1
