@@ -269,3 +269,25 @@ def test_resolver_does_not_guess_between_differently_priced_providers() -> None:
     finally:
         litellm.model_cost = original
         resolve_litellm_model.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openrouter/anthropic/claude-sonnet-4.6",
+        "claude-sonnet-4.6",
+        "github_copilot/claude-sonnet-4.6",
+    ],
+)
+def test_price_estimation_never_selects_interactive_copilot_auth(model: str) -> None:
+    # A catalog update added this alias. LiteLLM's completion_cost calls the
+    # Copilot device login flow even when given only local token counts.
+    catalog = {
+        "github_copilot/claude-sonnet-4.6": {"litellm_provider": "github_copilot"},
+    }
+    with patch.object(litellm, "model_cost", catalog):
+        resolve_litellm_model.cache_clear()
+        try:
+            assert resolve_litellm_model(model) is None
+        finally:
+            resolve_litellm_model.cache_clear()

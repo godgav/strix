@@ -234,7 +234,11 @@ def _serve(scenario: _Scenario) -> tuple[HTTPServer, type[_Gateway]]:
         {"scenario": scenario, "requests": [], "lock": threading.Lock()},
     )
     server = HTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # Each matrix case shuts down its own server. Avoid the default 500 ms
+    # shutdown poll on every case.
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     return server, handler
 
 
