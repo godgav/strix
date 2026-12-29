@@ -17,7 +17,9 @@ def resolve_litellm_model(model: str) -> str | None:
             if normalized.startswith(prefix):
                 normalized = normalized.removeprefix(prefix)
                 break
-        if not normalized:
+        # LiteLLM resolves Copilot credentials (including interactive device
+        # login) inside completion_cost. A local estimate must never start it.
+        if not normalized or normalized.startswith("github_copilot/"):
             return None
 
         model_cost = cast(
@@ -28,7 +30,7 @@ def resolve_litellm_model(model: str) -> str | None:
         if "/" not in normalized and isinstance(bare_entry, dict):
             provider = bare_entry.get("litellm_provider")
             if isinstance(provider, str) and provider:
-                return f"{provider}/{normalized}"
+                return None if provider == "github_copilot" else f"{provider}/{normalized}"
         if "/" in normalized and isinstance(bare_entry, dict):
             return normalized
 
@@ -48,7 +50,8 @@ def resolve_litellm_model(model: str) -> str | None:
                 if isinstance(model_cost.get(key), dict)
             }
             if len(matches) == 1 or len(prices) == 1:
-                return matches[0]
+                # Keep the ambiguity check above, then prefer a non-interactive alias.
+                return next((key for key in matches if not key.startswith("github_copilot/")), None)
         return None  # noqa: TRY300
     except Exception:  # noqa: BLE001
         return None
