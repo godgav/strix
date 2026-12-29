@@ -87,11 +87,38 @@ async def test_scoped_bm25_search(backend: MemoryBackend) -> None:
     for item in (record, other):
         scope = item.summary.engagement_id
         for term in ("CERTIFICATE", "renewal"):
-            [hit] = await backend.search(scope, RecallFilter(text=term), limit=1)
+            [hit] = await backend.search(scope, RecallFilter(text=term), limit=10)
             assert hit.record_id == item.record_id
             assert hit.summary == item.summary
             assert hit.score is not None
         assert await backend.search(scope, RecallFilter(text="missing"), limit=10) == []
+
+    # Same run ID, summary key, non-null asset ID and terms in both engagements.
+    shared_asset = "host' OR '1'='1"
+    grouped = {
+        item.summary.engagement_id: replace(
+            item, summary=replace(item.summary, asset_id=shared_asset), summary_key="grouped"
+        )
+        for item in (record, other)
+    }
+    for item in grouped.values():
+        await backend.save(item.summary.engagement_id, item)
+    for item in (record, other):
+        scope = item.summary.engagement_id
+        pair = grouped[scope]
+        assert pair.record_id not in {record.record_id, other.record_id}
+        for filters, expected in (
+            (RecallFilter(), (item, pair)),
+            (RecallFilter(text="certificate"), (item, pair)),
+            (RecallFilter(run_id="run-1"), (item, pair)),
+            (RecallFilter(ungrouped=True), (item,)),
+            (RecallFilter(asset_id=shared_asset), (pair,)),
+        ):
+            hits = await backend.search(scope, filters, limit=10)
+            assert {(hit.record_id, hit.summary) for hit in hits} == {
+                (r.record_id, r.summary) for r in expected
+            }
+            assert all(hit.summary.engagement_id == scope for hit in hits)
 
 
 async def test_invalid_scope_rejected_before_access(backend: MemoryBackend, tmp_path: Path) -> None:
